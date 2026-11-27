@@ -113,7 +113,7 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
   let media: VideoInfo;
   let cookieValid: boolean | undefined;
   let cookieDiagnosis: string | undefined;
-  let cookieConfigured = false;
+  let cookieConfigured: boolean | undefined;
   try {
     if (douyinUrl(validatedUrl)) {
       const cookie = env.DOUYIN_COOKIE ?? "";

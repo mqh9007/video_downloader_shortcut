@@ -3,6 +3,7 @@
  */
 
 import type { VideoInfo } from "../models";
+import { validatePublicUrl } from "../security";
 
 const KUAISHOU_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1";
@@ -15,11 +16,17 @@ const PAGE_HOSTS = new Set([
 ]);
 const MEDIA_DOMAINS = ["kwaicdn.com", "kwimgs.com", "yximgs.com", "kuaishou.com"];
 
+function isMobileSharePage(target: URL): boolean {
+  return target.protocol === "https:"
+    && /^[a-z0-9-]+\.m\.chenzhongtech\.com$/.test(target.hostname)
+    && /^\/fw\/photo\/[a-zA-Z0-9_-]+\/?$/.test(target.pathname);
+}
+
 export function isKuaishouPageUrl(url: string): boolean {
   const target = new URL(url);
   return ["http:", "https:"].includes(target.protocol)
     && !target.username && !target.password && !target.port
-    && PAGE_HOSTS.has(target.hostname);
+    && (PAGE_HOSTS.has(target.hostname) || isMobileSharePage(target));
 }
 
 export function isKuaishouMediaUrl(url: string): boolean {
@@ -35,6 +42,7 @@ function extractPhotoId(url: string): string | null {
 async function fetchSharePage(url: string): Promise<{ url: string; html: string }> {
   for (let hop = 0; hop <= 5; hop++) {
     if (!isKuaishouPageUrl(url)) break;
+    if (hop > 0 && !PAGE_HOSTS.has(new URL(url).hostname)) await validatePublicUrl(url);
     const response = await fetch(url, {
       headers: { "User-Agent": KUAISHOU_UA, "Accept-Language": "zh-CN,zh;q=0.9" },
       redirect: "manual",
