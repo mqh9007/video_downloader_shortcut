@@ -42,7 +42,7 @@ npx wrangler secret put PROXY_DOWNLOADS
 请求体：
 
 ```json
-{ "text": "抖音/B站分享文本或链接" }
+{ "text": "抖音、B站或快手的分享文本或链接" }
 ```
 
 请求头（可选）：`X-API-Key`
@@ -61,6 +61,7 @@ npx wrangler secret put PROXY_DOWNLOADS
 **注意**：默认 `downloads[].url` 是原始 CDN 链接，快捷指令下载时必须带 Referer：
 - 抖音：`Referer: https://www.douyin.com/`
 - B站：`Referer: https://www.bilibili.com/`
+- 快手：`Referer: https://www.kuaishou.com/`
 
 #### `code` 取值
 
@@ -76,6 +77,7 @@ npx wrangler secret put PROXY_DOWNLOADS
 | 200 | ❌ | 通用解析失败 | 可重试 |
 | 201 | ❌ | 抖音 Cookie 缺失/失效导致失败 | 重新导出 Cookie，重试无用 |
 | 202 | ❌ | 作品已删除/私密/被限制访问 | 重试无用 |
+| 203 | ❌ | 抖音网页未提供可下载的作品数据（包括网页过滤的限时日常） | 在抖音 App 内查看原链接 |
 | 400/401/… | ❌ | HTTP 层错误（入参、鉴权） | 检查请求 |
 
 ### `GET /api/media/download?url=...&filename=...`（可选代理，需 PROXY_DOWNLOADS=true）

@@ -11,9 +11,9 @@ import type {
   PublicDownloadItem,
   VideoInfo,
 } from "./models";
-import { extractDouyin } from "./platforms/douyin";
+import { DouyinWebDetailUnavailable, extractDouyin } from "./platforms/douyin";
 import { extractBilibili } from "./platforms/bilibili";
-import { extractKuaishou } from "./platforms/kuaishou";
+import { extractKuaishou, isKuaishouMediaUrl, isKuaishouPageUrl } from "./platforms/kuaishou";
 
 export interface Env {
   PUBLIC_BASE_URL?: string;
@@ -59,11 +59,6 @@ function douyinUrl(url: string): boolean {
 function bilibiliUrl(url: string): boolean {
   const h = new URL(url).hostname.toLowerCase();
   return h === "bilibili.com" || h.endsWith(".bilibili.com") || h === "b23.tv" || h.endsWith(".b23.tv");
-}
-
-function kuaishouUrl(url: string): boolean {
-  const h = new URL(url).hostname.toLowerCase();
-  return h === "kuaishou.com" || h.endsWith(".kuaishou.com") || h === "v.kuaishou.com" || h === "m.kuaishou.com" || h === "www.kuaishou.com";
 }
 
 async function handleShortcutParse(request: Request, env: Env): Promise<Response> {
@@ -129,7 +124,7 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
       cookieDiagnosis = dr.diagnosis;
     } else if (bilibiliUrl(validatedUrl)) {
       media = await extractBilibili(validatedUrl);
-    } else if (kuaishouUrl(validatedUrl)) {
+    } else if (isKuaishouPageUrl(validatedUrl)) {
       media = await extractKuaishou(validatedUrl);
     } else {
       return json(
@@ -150,10 +145,11 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
     }
   } catch (exc) {
     const msg = exc instanceof Error ? exc.message : "解析失败，请稍后重试";
-    // 区分「需要更新 Cookie」和「作品本身不可用」，快捷指令据此给不同提示：
-    // 前者要用户去重新导出 Cookie，后者重试也没用。
+    // 区分网页无详情、Cookie 问题和明确的作品访问限制。
     let code = 200;
-    if (/Cookie/.test(msg)) {
+    if (exc instanceof DouyinWebDetailUnavailable) {
+      code = 203;
+    } else if (/Cookie/.test(msg)) {
       code = 201;
     } else if (/已删除|私密|被限制访问/.test(msg)) {
       code = 202;
@@ -180,7 +176,7 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
   let downloadsReferer = "https://www.bilibili.com/";
   if (douyinUrl(validatedUrl)) {
     downloadsReferer = "https://www.douyin.com/";
-  } else if (kuaishouUrl(validatedUrl)) {
+  } else if (isKuaishouPageUrl(validatedUrl)) {
     downloadsReferer = "https://www.kuaishou.com/";
   }
   const downloads: PublicDownloadItem[] = [];
@@ -304,11 +300,14 @@ async function handleMediaDownload(request: Request, _env: Env): Promise<Respons
 
   let upstream: Response;
   try {
+    const referer = isKuaishouMediaUrl(targetUrl)
+      ? "https://www.kuaishou.com/"
+      : douyinUrl(targetUrl) ? "https://www.douyin.com/" : "https://www.bilibili.com/";
     upstream = await fetch(targetUrl, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/137.0.0.0 Safari/537.36",
-        Referer: douyinUrl(targetUrl) ? "https://www.douyin.com/" : "https://www.bilibili.com/",
+        Referer: referer,
       },
     });
   } catch (exc) {

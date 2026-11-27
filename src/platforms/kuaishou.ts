@@ -1,9 +1,5 @@
 /**
- * 快手解析模块。
- * 三层策略：
- *   1) GraphQL API（visionVideoDetail）—— 需要 photoId + 正确参数
- *   2) 分享页 HTML 抓取 window.__APOLLO_STATE__ GraphQL 缓存
- *   3) 兜底：解析 HTML 中的 <video> / ld+json / og:video 标签
+ * 快手解析模块。优先读取移动分享页和桌面作品页提供的视频信息。
  */
 
 import type { VideoInfo } from "../models";
@@ -13,23 +9,77 @@ const KUAISHOU_UA =
 
 class KuaishouError extends Error {}
 
+const PAGE_HOSTS = new Set([
+  "kuaishou.com", "www.kuaishou.com", "m.kuaishou.com", "v.kuaishou.com",
+  "m.gifshow.com", "v.m.chenzhongtech.com",
+]);
+const MEDIA_DOMAINS = ["kwaicdn.com", "kwimgs.com", "yximgs.com", "kuaishou.com"];
+
+export function isKuaishouPageUrl(url: string): boolean {
+  const target = new URL(url);
+  return ["http:", "https:"].includes(target.protocol)
+    && !target.username && !target.password && !target.port
+    && PAGE_HOSTS.has(target.hostname);
+}
+
+export function isKuaishouMediaUrl(url: string): boolean {
+  const host = new URL(url).hostname;
+  return MEDIA_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
 function extractPhotoId(url: string): string | null {
-  const m =
-    url.match(/v\.kuaishou\.com\/([A-Za-z0-9_-]+)/) ??
-    url.match(/kuaishou\.com\/(?:short-video|f|photo\/id|new-video)\/([A-Za-z0-9_-]+)/);
+  const m = new URL(url).pathname.match(/^\/(?:short-video|photo\/id|new-video)\/([A-Za-z0-9_-]+)\/?$/);
   return m?.[1] ?? null;
 }
 
-async function followShortLink(url: string): Promise<string> {
-  try {
-    const resp = await fetch(url, {
+async function fetchSharePage(url: string): Promise<{ url: string; html: string }> {
+  for (let hop = 0; hop <= 5; hop++) {
+    if (!isKuaishouPageUrl(url)) break;
+    const response = await fetch(url, {
       headers: { "User-Agent": KUAISHOU_UA, "Accept-Language": "zh-CN,zh;q=0.9" },
-      redirect: "follow",
+      redirect: "manual",
     });
-    return resp.url || url;
-  } catch {
-    return url;
+    if (response.ok) return { url, html: await response.text() };
+    const location = response.headers.get("Location");
+    await response.body?.cancel();
+    if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
+    url = new URL(location, url).href;
   }
+  throw new KuaishouError("快手公开分享页暂时无法访问，请检查链接或稍后重试。");
+}
+
+function parseMobileShare(url: string, html: string): VideoInfo | null {
+  if (!new URL(url).pathname.startsWith("/fw/photo/")) return null;
+  const stateMatch = html.match(/window\.INIT_STATE\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/);
+  if (!stateMatch) return null;
+  const state = JSON.parse(stateMatch[1]) as Record<string, {
+    photo?: {
+      photoId?: string;
+      caption?: string;
+      userName?: string;
+      duration?: number;
+      coverUrls?: { url?: string }[];
+      mainMvUrls?: { url?: string }[];
+    };
+  } | null>;
+  const entries = Object.values(state).filter((entry) => Array.isArray(entry?.photo?.mainMvUrls));
+  const photo = entries.length === 1 ? entries[0]?.photo : undefined;
+  if (!photo) return null;
+  for (const item of photo.mainMvUrls ?? []) {
+    if (typeof item?.url !== "string") continue;
+    const media = new URL(item.url, url);
+    if (!["http:", "https:"].includes(media.protocol) || media.username || media.password || media.port
+      || !isKuaishouMediaUrl(media.href) || !/\.mp4$/i.test(media.pathname)) continue;
+    return {
+      ...buildFromUrl(url, media.href, html),
+      id: photo.photoId ?? "",
+      title: photo.caption || "快手作品",
+      uploader: photo.userName ?? null,
+      duration: typeof photo.duration === "number" ? photo.duration / 1000 : null,
+      thumbnail: photo.coverUrls?.[0]?.url ?? null,
+    };
+  }
+  return null;
 }
 
 /** 策略 1：GraphQL API */
@@ -87,12 +137,8 @@ async function tryGraphQL(photoId: string): Promise<VideoInfo | null> {
 }
 
 /** 策略 2：抓取分享页 HTML 中的 __APOLLO_STATE__ */
-async function tryHtmlApollo(url: string): Promise<VideoInfo | null> {
+function tryHtmlApollo(url: string, html: string): VideoInfo | null {
   try {
-    const resp = await fetch(url, { headers: { "User-Agent": KUAISHOU_UA } });
-    if (!resp.ok) return null;
-    const html = await resp.text();
-
     const apolloMatch = html.match(/window\.__APOLLO_STATE__\s*=\s*(\{.*?\})\s*(?:<\/script>|\n)/s);
     if (!apolloMatch) return null;
 
@@ -130,14 +176,10 @@ async function tryHtmlApollo(url: string): Promise<VideoInfo | null> {
 }
 
 /** 策略 3：从 HTML 中直接提取 <video src> / ld+json / og:video */
-async function tryHtmlScrape(url: string): Promise<VideoInfo | null> {
+function tryHtmlScrape(url: string, html: string): VideoInfo | null {
   try {
-    const resp = await fetch(url, { headers: { "User-Agent": KUAISHOU_UA } });
-    if (!resp.ok) return null;
-    const html = await resp.text();
-
     // A) <video src="...">
-    const videoMatch = html.match(/<video[^>]+src\s*=\s*["']([^"']+\.(?:mp4|m3u8|mov))["']/i);
+    const videoMatch = html.match(/<video[^>]+src\s*=\s*["']([^"']+\.(?:mp4|m3u8|mov)(?:\?[^"']*)?)["']/i);
     if (videoMatch) {
       return buildFromUrl(url, videoMatch[1], html);
     }
@@ -185,23 +227,18 @@ function buildFromUrl(pageUrl: string, downloadUrl: string, html: string): Video
 }
 
 export async function extractKuaishou(url: string): Promise<VideoInfo> {
-  const finalUrl = await followShortLink(url);
-  const photoId = extractPhotoId(finalUrl) ?? extractPhotoId(url);
-
-  // 按序尝试三种策略
-  if (photoId) {
-    const r1 = await tryGraphQL(photoId);
-    if (r1) return r1;
-    const r2 = await tryHtmlApollo(finalUrl);
-    if (r2) return r2;
-    const r3 = await tryHtmlScrape(finalUrl);
-    if (r3) return r3;
-  } else {
-    const r4 = await tryHtmlApollo(finalUrl);
-    if (r4) return r4;
-    const r5 = await tryHtmlScrape(finalUrl);
-    if (r5) return r5;
+  const page = await fetchSharePage(url);
+  let mobile: VideoInfo | null = null;
+  try {
+    mobile = parseMobileShare(page.url, page.html);
+  } catch {
+    // 公开页面的数据格式不匹配时，继续检查其他 HTML 元数据。
   }
+  const publicVideo = mobile ?? tryHtmlApollo(page.url, page.html) ?? tryHtmlScrape(page.url, page.html);
+  if (publicVideo) return publicVideo;
+  const photoId = extractPhotoId(page.url);
+  const detail = photoId ? await tryGraphQL(photoId) : null;
+  if (detail) return detail;
 
   throw new KuaishouError(
     "无法解析快手作品信息，请检查链接是否有效，或该作品需要登录/已删除。",

@@ -21,6 +21,14 @@ const DETAIL_RETRY_DELAY_MS = 400;
 
 class DouyinError extends Error {}
 
+export class DouyinWebDetailUnavailable extends DouyinError {
+  constructor(reason?: unknown) {
+    super(reason === "story_25_filter"
+      ? "这条限时日常未通过抖音网页接口提供下载，请在抖音 App 中查看。"
+      : "抖音网页接口未提供可下载的作品数据。作品可能仍可在抖音 App 内观看。");
+  }
+}
+
 function firstUrl(value: unknown): string | null {
   if (typeof value !== "object" || value === null) return null;
   const urls = (value as { url_list?: string[] }).url_list;
@@ -179,6 +187,7 @@ function extractDetailAssets(item: Record<string, unknown>): MediaAsset[] {
 
 interface DetailResult {
   info: VideoInfo | null;
+  webDetailUnavailable?: boolean;
   /** cookie 是否有效：true=有效，false=无效/过期，undefined=未使用 cookie */
   cookieValid?: boolean;
   /** 诊断信息：cookie 无效时的原因 */
@@ -261,15 +270,12 @@ async function fetchDetail(
   const cookieValid = statusOk && hasDetail;
 
   if (!cookieValid) {
-    // status_code 为 0 但 aweme_detail 为空：作品被过滤/已删除/不存在，
-    // 这不是 cookie 的问题，filter_detail.filter_reason 会给出原因。
+    // 网页没有返回详情，不能据此判断 App 可见性或 Cookie 是否失效。
     if (statusOk) {
-      const reason = data?.filter_detail?.filter_reason ?? "unknown";
-      const notice = data?.filter_detail?.notice || data?.filter_detail?.detail_msg || "";
-      console.log("[Douyin] aweme filtered:", JSON.stringify(data?.filter_detail));
-      throw new DouyinError(
-        `抖音未返回该作品数据（可能已删除、私密或被限制访问）${notice ? `：${notice}` : `，filter_reason=${reason}`}`,
-      );
+      const reason = data?.filter_detail?.filter_reason;
+      console.log("[Douyin] Web detail missing; filter reason:", reason);
+      if (data?.filter_detail != null) throw new DouyinWebDetailUnavailable(reason);
+      return { info: null, webDetailUnavailable: true };
     }
     const reason = `status_code=${data?.status_code ?? "?"} msg=${data?.desc ?? "?"}`;
     console.log("[Douyin] Detail API response:", JSON.stringify({
@@ -534,6 +540,9 @@ export async function extractDouyin(
   // 记录 cookie 有效性 + 诊断信息（用于主流程通知）
   const cookieValid = detail.cookieValid;
   const diagnosis = detail.diagnosis;
+  const shareError = (error: unknown) => detail.webDetailUnavailable
+    ? new DouyinWebDetailUnavailable()
+    : fallbackError(error, cookie, cookieValid, diagnosis);
 
   // fallback：公开分享页。注意抖音已移除分享页里的 SSR 作品数据，
   // 这条路径基本只会抛错；保留它是为了兼容抖音可能的回滚。
@@ -546,12 +555,12 @@ export async function extractDouyin(
     if (!resp.ok) throw new DouyinError("抖音公开分享页访问失败");
     html = await resp.text();
   } catch (e) {
-    throw fallbackError(e, cookie, cookieValid, diagnosis);
+    throw shareError(e);
   }
   try {
     return { info: parseRouterData(html, url), cookieValid, diagnosis };
   } catch (e) {
-    throw fallbackError(e, cookie, cookieValid, diagnosis);
+    throw shareError(e);
   }
 }
 

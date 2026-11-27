@@ -61,8 +61,9 @@ async function resolveHostname(hostname: string): Promise<string[]> {
   const url = 'https://1.1.1.1/dns-query?name=' + encodeURIComponent(hostname) + '&type=A';
   const resp = await fetch(url, { headers: { Accept: 'application/dns-json' } });
   if (!resp.ok) throw new HTTPError(400, '无法解析该域名');
-  const data = (await resp.json()) as { Answer?: { data: string }[] };
-  return (data.Answer ?? []).map((a) => a.data).filter(Boolean) as string[];
+  const data = (await resp.json()) as { Answer?: { type: number; data: string }[] };
+  // A 查询的响应也可能包含 CDN 的 CNAME 记录。只有 A 记录是待校验的地址。
+  return (data.Answer ?? []).filter((record) => record.type === 1).map((record) => record.data);
 }
 
 export async function validatePublicUrl(input: string): Promise<string> {
@@ -91,6 +92,8 @@ export async function validatePublicUrl(input: string): Promise<string> {
     'v.kuaishou.com',
     'www.kuaishou.com',
     'm.kuaishou.com',
+    'm.gifshow.com',
+    'v.m.chenzhongtech.com',
     'live.kuaishou.com',
   ]);
   if (/^[\d.]+$/.test(hostname) || hostname.includes(':')) {
