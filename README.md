@@ -42,7 +42,7 @@ npx wrangler secret put PROXY_DOWNLOADS
 请求体：
 
 ```json
-{ "text": "抖音、B站或快手的分享文本或链接" }
+{ "text": "抖音、B站、快手或小红书的分享文本或链接" }
 ```
 
 请求头（可选）：`X-API-Key`
@@ -62,6 +62,7 @@ npx wrangler secret put PROXY_DOWNLOADS
 - 抖音：`Referer: https://www.douyin.com/`
 - B站：`Referer: https://www.bilibili.com/`
 - 快手：`Referer: https://www.kuaishou.com/`
+- 小红书：`Referer: https://www.xiaohongshu.com/`。链接失效时，从 App 重新复制公开笔记的分享链接。
 
 #### `code` 取值
 

@@ -14,6 +14,7 @@ import type {
 import { DouyinWebDetailUnavailable, extractDouyin } from "./platforms/douyin";
 import { extractBilibili } from "./platforms/bilibili";
 import { extractKuaishou, isKuaishouMediaUrl, isKuaishouPageUrl } from "./platforms/kuaishou";
+import { extractXiaohongshu, isXiaohongshuMediaUrl, isXiaohongshuPageUrl, XHS_REFERER } from "./platforms/xiaohongshu";
 
 export interface Env {
   PUBLIC_BASE_URL?: string;
@@ -126,14 +127,17 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
       media = await extractBilibili(validatedUrl);
     } else if (isKuaishouPageUrl(validatedUrl)) {
       media = await extractKuaishou(validatedUrl);
+    } else if (isXiaohongshuPageUrl(validatedUrl)) {
+      media = await extractXiaohongshu(validatedUrl);
     } else {
+      const message = "目前支持抖音、Bilibili、快手和小红书的分享链接";
       return json(
         {
           success: false,
           code: 101,
-          message: "目前只支持抖音、Bilibili、快手的分享链接",
-          notification: "目前只支持抖音、Bilibili、快手的分享链接",
-          error: "目前只支持抖音、Bilibili、快手的分享链接",
+          message,
+          notification: message,
+          error: message,
           source_url: validatedUrl,
           media: null,
           downloads: [],
@@ -178,6 +182,8 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
     downloadsReferer = "https://www.douyin.com/";
   } else if (isKuaishouPageUrl(validatedUrl)) {
     downloadsReferer = "https://www.kuaishou.com/";
+  } else if (isXiaohongshuPageUrl(validatedUrl)) {
+    downloadsReferer = XHS_REFERER;
   }
   const downloads: PublicDownloadItem[] = [];
   if (media.download_url) {
@@ -300,9 +306,10 @@ async function handleMediaDownload(request: Request, _env: Env): Promise<Respons
 
   let upstream: Response;
   try {
-    const referer = isKuaishouMediaUrl(targetUrl)
-      ? "https://www.kuaishou.com/"
-      : douyinUrl(targetUrl) ? "https://www.douyin.com/" : "https://www.bilibili.com/";
+    let referer = "https://www.bilibili.com/";
+    if (isXiaohongshuMediaUrl(targetUrl)) referer = XHS_REFERER;
+    else if (isKuaishouMediaUrl(targetUrl)) referer = "https://www.kuaishou.com/";
+    else if (douyinUrl(targetUrl)) referer = "https://www.douyin.com/";
     upstream = await fetch(targetUrl, {
       headers: {
         "User-Agent":
@@ -331,7 +338,8 @@ async function handleMediaDownload(request: Request, _env: Env): Promise<Respons
 function sanitizeFilename(name: string, contentType: string): string {
   let base = name.replace(/[\r\n]/g, "").slice(0, 180) || "媒体文件";
   if (!/\.\w+$/.test(base)) {
-    base += contentType.startsWith("video/") ? ".mp4" : ".jpg";
+    const imageType = contentType.match(/^image\/(webp|png|gif|avif|heic)(?:;|$)/i)?.[1];
+    base += contentType.startsWith("video/") ? ".mp4" : imageType ? `.${imageType.toLowerCase()}` : ".jpg";
   }
   return base;
 }
