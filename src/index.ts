@@ -157,7 +157,7 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
     let code = 200;
     if (exc instanceof DouyinWebDetailUnavailable) {
       code = 203;
-    } else if (/Cookie/.test(msg)) {
+    } else if (douyinUrl(validatedUrl) && /Cookie/.test(msg)) {
       code = 201;
     } else if (/已删除|私密|被限制访问/.test(msg)) {
       code = 202;
