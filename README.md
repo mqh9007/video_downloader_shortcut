@@ -104,14 +104,10 @@ npx wrangler deploy
 
 ### 小红书登录态（可选）
 
-在 Worker 的 **Settings → Variables and Secrets** 里，把 `XHS_COOKIE` 和
-`XHS_COOKIE_API_KEY` 都设为 Secret。`XHS_COOKIE` 填自己的小红书登录会话的
-`Cookie` 请求头值，私用密钥填独立的随机长字符串。
-在个人快捷指令的解析请求中添加 `X-XHS-API-Key`，值为这把私用密钥。
-如已经使用 `X-API-Key`，也继续保留它。
-
-请只在个人客户端使用这把密钥。把它编译进网页会让网站访客获得使用登录态的权限。
-没有私用请求头的请求仍使用公开分享页。会话过期时通过 Secret 更新 Cookie。
+内部部署时，在 Worker 的 **Settings → Variables and Secrets** 里将 `XHS_COOKIE`
+设为 Secret，值填自己的小红书登录会话的 `Cookie` 请求头值。配置后，小红书解析请求
+会自动使用该登录态。已配置 `PUBLIC_API_KEY` 的部署继续使用 `X-API-Key`。
+会话过期时通过 Secret 更新 Cookie。
 
 ## 抖音 Cookie（必需）
 
