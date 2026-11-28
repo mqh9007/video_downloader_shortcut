@@ -6,6 +6,9 @@ const NOTE_HOSTS = new Set(["xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohon
 const NOTE_PATH = /^\/(?:explore|discovery\/item|user\/profile\/[0-9a-f]{24})\/([0-9a-f]{24})\/?$/i;
 const MEDIA_DOMAINS = ["xhscdn.com", "xhsimg.com"];
 const UNAVAILABLE = "小红书公开页面未提供笔记内容，请在 App 内重新复制公开笔记的分享链接";
+const LOGIN_REQUIRED = "小红书要求登录后查看此笔记，当前无法从公开页面下载。请在小红书 App 内打开原笔记";
+const RESTRICTED = "小红书限制了此笔记的网页访问，请在小红书 App 内打开原笔记";
+const RATE_LIMITED = "小红书暂时限制了请求频率，请稍后再试";
 const PAGE_LIMIT = 5 * 1024 * 1024;
 
 function webUrl(value: string, base?: string): URL | null {
@@ -33,10 +36,25 @@ function canFetch(url: URL): boolean {
   return NOTE_HOSTS.has(url.hostname) && NOTE_PATH.test(url.pathname);
 }
 
-async function fetchNote(initial: string): Promise<{ url: string; html: string }> {
+function accessError(url: URL, status = 0): string | null {
+  if (!NOTE_HOSTS.has(url.hostname)) return null;
+  if (status === 401 || /^\/login(?:\/|$)/.test(url.pathname)) return LOGIN_REQUIRED;
+  if (status === 403 || url.pathname.startsWith("/404/sec_")) return RESTRICTED;
+  if (status === 429) return RATE_LIMITED;
+  return null;
+}
+
+async function fetchNote(initial: string, cookie?: string): Promise<{ url: string; html: string }> {
   let url = webUrl(initial);
   for (let hop = 0; url && canFetch(url) && hop <= 5; hop++) {
-    const response = await fetch(url.href, { redirect: "manual", signal: AbortSignal.timeout(12000) });
+    const headers = new Headers();
+    if (cookie && url.origin === "https://www.xiaohongshu.com" && NOTE_PATH.test(url.pathname)) {
+      headers.set("Cookie", cookie);
+      headers.set("Cache-Control", "no-store");
+    }
+    const response = await fetch(url.href, {
+      headers, redirect: "manual", signal: AbortSignal.timeout(12000),
+    });
     if (response.ok && response.body) {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -55,8 +73,12 @@ async function fetchNote(initial: string): Promise<{ url: string; html: string }
     }
     const location = response.headers.get("Location");
     await response.body?.cancel();
+    const error = accessError(url, response.status);
+    if (error) throw new Error(error);
     if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
     url = webUrl(location, url.href);
+    const redirectError = url && accessError(url);
+    if (redirectError) throw new Error(redirectError);
   }
   throw new Error(UNAVAILABLE);
 }
@@ -161,12 +183,13 @@ export function parseXiaohongshuNote(html: string, page: string): VideoInfo {
   };
 }
 
-export async function extractXiaohongshu(url: string): Promise<VideoInfo> {
+export async function extractXiaohongshu(url: string, cookie?: string): Promise<VideoInfo> {
   const initial = webUrl(url);
   if (!initial || !canFetch(initial)) throw new Error("请粘贴小红书公开笔记的分享短链或笔记链接");
+  if (cookie && /[^\x20-\x7e]/.test(cookie)) throw new Error("小红书 Cookie 格式无效");
   let page: { url: string; html: string };
   try {
-    page = await fetchNote(url);
+    page = await fetchNote(url, cookie);
   } catch (error) {
     if (error instanceof TypeError || error instanceof DOMException) throw new Error(UNAVAILABLE);
     throw error;

@@ -102,6 +102,17 @@ npx wrangler secret put PROXY_DOWNLOADS       # true = 视频流经 Worker
 npx wrangler deploy
 ```
 
+### 小红书登录态（可选）
+
+在 Worker 的 **Settings → Variables and Secrets** 里，把 `XHS_COOKIE` 和
+`XHS_COOKIE_API_KEY` 都设为 Secret。`XHS_COOKIE` 填自己的小红书登录会话的
+`Cookie` 请求头值，私用密钥填独立的随机长字符串。
+在个人快捷指令的解析请求中添加 `X-XHS-API-Key`，值为这把私用密钥。
+如已经使用 `X-API-Key`，也继续保留它。
+
+请只在个人客户端使用这把密钥。把它编译进网页会让网站访客获得使用登录态的权限。
+没有私用请求头的请求仍使用公开分享页。会话过期时通过 Secret 更新 Cookie。
+
 ## 抖音 Cookie（必需）
 
 抖音已在 2026 年移除公开分享页里的 SSR 作品数据（`window._ROUTER_DATA` 中不再有

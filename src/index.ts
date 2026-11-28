@@ -20,12 +20,14 @@ export interface Env {
   PUBLIC_BASE_URL?: string;
   PUBLIC_API_KEY?: string;
   DOUYIN_COOKIE?: string;
+  XHS_COOKIE?: string;
+  XHS_COOKIE_API_KEY?: string;
 }
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-API-Key",
+  "Access-Control-Allow-Headers": "Content-Type, X-API-Key, X-XHS-API-Key",
 };
 
 function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -115,6 +117,7 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
   let cookieValid: boolean | undefined;
   let cookieDiagnosis: string | undefined;
   let cookieConfigured: boolean | undefined;
+  let xhsSessionUsed = false;
   try {
     if (douyinUrl(validatedUrl)) {
       const cookie = env.DOUYIN_COOKIE ?? "";
@@ -128,7 +131,14 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
     } else if (isKuaishouPageUrl(validatedUrl)) {
       media = await extractKuaishou(validatedUrl);
     } else if (isXiaohongshuPageUrl(validatedUrl)) {
-      media = await extractXiaohongshu(validatedUrl);
+      const privateKey = env.XHS_COOKIE_API_KEY;
+      const provided = request.headers.get("X-XHS-API-Key");
+      if (provided && (!privateKey || provided !== privateKey)) {
+        return errorResponse(401, "小红书私用 API Key 无效");
+      }
+      const cookie = privateKey && provided === privateKey ? env.XHS_COOKIE?.trim() : undefined;
+      xhsSessionUsed = Boolean(cookie);
+      media = await extractXiaohongshu(validatedUrl, cookie);
     } else {
       const message = "目前支持抖音、Bilibili、快手和小红书的分享链接";
       return json(
@@ -240,7 +250,7 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
     downloads,
     downloads_referer: downloadsReferer,
     task_endpoint: baseUrl ? `${baseUrl}/api/tasks` : null,
-  } satisfies PublicParseResponse);
+  } satisfies PublicParseResponse, 200, xhsSessionUsed ? { "Cache-Control": "private, no-store" } : {});
 }
 
 function buildMessage(summary: string, cookieValid?: boolean, diagnosis?: string, cookieConfigured?: boolean): string {
