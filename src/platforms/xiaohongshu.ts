@@ -9,6 +9,7 @@ const SHORT_UNAVAILABLE = "小红书分享链接未跳转到支持的笔记页�
 const RESTRICTED = "小红书限制了此笔记的网页访问，请在小红书 App 内打开原笔记";
 const RATE_LIMITED = "小红书暂时限制了请求频率，请稍后再试";
 const PAGE_LIMIT = 5 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 12000;
 
 function webUrl(value: string, base?: string): URL | null {
   try {
@@ -41,56 +42,93 @@ function sessionStatus(cookieSent: boolean): string {
 
 function accessError(url: URL, cookieSent: boolean, status = 0): string | null {
   if (!NOTE_HOSTS.has(url.hostname)) return null;
-  if (status === 401 || /^\/login(?:\/|$)/.test(url.pathname)) {
+  if (status === 403 || /^\/(?:captcha|verify)(?:\/|$)/.test(url.pathname)
+    || /^\/website-login\/(?:captcha|verify)(?:\/|$)/.test(url.pathname)
+    || url.pathname.startsWith("/404/sec_")) {
+    return `${RESTRICTED}（${sessionStatus(cookieSent)}）`;
+  }
+  if (status === 401 || /^\/(?:login|website-login)(?:\/|$)/.test(url.pathname)) {
     const next = cookieSent ? "请确认该网页登录会话仍有效" : "请检查当前部署的 XHS_COOKIE 配置";
     return `小红书要求登录（${sessionStatus(cookieSent)}），${next}`;
   }
-  if (status === 403 || url.pathname.startsWith("/404/sec_")) return RESTRICTED;
   if (status === 429) return RATE_LIMITED;
   return null;
 }
 
+function unsupportedRedirect(target: URL | null, stage: string, cookieSent: boolean): Error {
+  const knownHost = target && (NOTE_HOSTS.has(target.hostname) || SHORT_HOSTS.has(target.hostname)
+    || ["rednote.com", "www.rednote.com"].includes(target.hostname));
+  // Keep redirect queries, note IDs, and credentials out of errors and logs.
+  const path = target?.pathname.match(/^\/(?:[a-z][a-z-]{0,30})(?=\/|$)/)?.[0];
+  const destination = knownHost ? `${target.hostname}${path ?? "/"}` : "未支持的目标";
+  return new Error(`小红书${stage}跳转到非笔记地址 ${destination}（${sessionStatus(cookieSent)}）`);
+}
+
+function transportError(url: URL, cookieSent: boolean, stage: "fetch" | "read", timedOut: boolean): Error {
+  const destination = SHORT_HOSTS.has(url.hostname) ? "短链" : "笔记页";
+  const reason = timedOut ? "超时" : "失败";
+  console.warn("[XHS] 请求异常", { host: url.hostname, stage, timedOut, cookieSent });
+  const action = stage === "fetch" ? "连接" : "读取";
+  return new Error(`小红书${destination}${action}${reason}（${sessionStatus(cookieSent)}），请稍后重试`);
+}
+
 async function fetchNote(initial: string, cookie?: string): Promise<{ url: string; html: string; cookieSent: boolean }> {
   let url = webUrl(initial);
-  for (let hop = 0; url && canFetch(url) && hop <= 5; hop++) {
+  let retriesRemaining = 1;
+  for (let hop = 0; url && canFetch(url) && hop <= 5;) {
+    const requestUrl = url;
     const headers = new Headers();
-    if (cookie && url.origin === "https://www.xiaohongshu.com" && NOTE_PATH.test(url.pathname)) {
+    if (cookie && requestUrl.origin === "https://www.xiaohongshu.com" && NOTE_PATH.test(requestUrl.pathname)) {
       headers.set("Cookie", cookie);
       headers.set("Cache-Control", "no-store");
     }
     const cookieSent = headers.has("Cookie");
-    const response = await fetch(url.href, {
-      headers, redirect: "manual", signal: AbortSignal.timeout(12000),
-    });
-    if (response.ok && response.body) {
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    let response: Response;
+    try {
+      response = await fetch(requestUrl.href, { headers, redirect: "manual", signal });
+    } catch {
+      if (retriesRemaining > 0) {
+        retriesRemaining -= 1;
+        continue;
+      }
+      throw transportError(requestUrl, cookieSent, "fetch", signal.aborted);
+    }
+    if (response.ok && response.body && NOTE_HOSTS.has(requestUrl.hostname)) {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let html = "";
       let size = 0;
       for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return { url: url.href, html: html + decoder.decode(), cookieSent };
+        const { value, done } = await reader.read().catch(() => {
+          throw transportError(requestUrl, cookieSent, "read", signal.aborted);
+        });
+        if (done) return { url: requestUrl.href, html: html + decoder.decode(), cookieSent };
         size += value.byteLength;
         if (size > PAGE_LIMIT) {
-          await reader.cancel();
+          await reader.cancel().catch(() => {});
           throw new Error("小红书笔记页面过大，请重新复制分享链接");
         }
         html += decoder.decode(value, { stream: true });
       }
     }
     const location = response.headers.get("Location");
-    await response.body?.cancel();
-    const error = accessError(url, cookieSent, response.status);
+    await response.body?.cancel().catch(() => {});
+    const error = accessError(requestUrl, cookieSent, response.status);
     if (error) throw new Error(error);
     if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
-      if (NOTE_HOSTS.has(url.hostname)) {
+      if (NOTE_HOSTS.has(requestUrl.hostname)) {
         throw new Error(`小红书笔记页返回 HTTP ${response.status}（${sessionStatus(cookieSent)}）`);
       }
-      break;
+      throw new Error(`小红书短链返回 HTTP ${response.status}，未提供笔记跳转地址`);
     }
-    url = webUrl(location, url.href);
+    url = webUrl(location, requestUrl.href);
     const redirectError = url && accessError(url, cookieSent);
     if (redirectError) throw new Error(redirectError);
+    if (!url || !canFetch(url)) {
+      throw unsupportedRedirect(url, SHORT_HOSTS.has(requestUrl.hostname) ? "短链" : "笔记页", cookieSent);
+    }
+    hop += 1;
   }
   throw new Error(SHORT_UNAVAILABLE);
 }
@@ -202,14 +240,6 @@ export async function extractXiaohongshu(url: string, cookie?: string): Promise<
   const initial = webUrl(url);
   if (!initial || !canFetch(initial)) throw new Error("请粘贴小红书公开笔记的分享短链或笔记链接");
   if (cookie && /[^\x20-\x7e]/.test(cookie)) throw new Error("小红书 Cookie 格式无效");
-  let page: Awaited<ReturnType<typeof fetchNote>>;
-  try {
-    page = await fetchNote(url, cookie);
-  } catch (error) {
-    if (error instanceof TypeError || error instanceof DOMException) {
-      throw new Error("解析服务暂时无法访问小红书，请稍后重试");
-    }
-    throw error;
-  }
+  const page = await fetchNote(url, cookie);
   return parseXiaohongshuNote(page.html, page.url, page.cookieSent);
 }
