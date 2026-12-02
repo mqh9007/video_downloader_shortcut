@@ -21,6 +21,7 @@ export interface Env {
   PUBLIC_API_KEY?: string;
   DOUYIN_COOKIE?: string;
   XHS_COOKIE?: string;
+  REDNOTE_COOKIE?: string;
 }
 
 const CORS_HEADERS = {
@@ -130,9 +131,9 @@ async function handleShortcutParse(request: Request, env: Env): Promise<Response
     } else if (isKuaishouPageUrl(validatedUrl)) {
       media = await extractKuaishou(validatedUrl);
     } else if (isXiaohongshuPageUrl(validatedUrl)) {
-      const cookie = env.XHS_COOKIE?.trim();
-      xhsSessionUsed = Boolean(cookie);
-      media = await extractXiaohongshu(validatedUrl, cookie);
+      const cookies = { xhs: env.XHS_COOKIE?.trim(), rednote: env.REDNOTE_COOKIE?.trim() };
+      xhsSessionUsed = Boolean(cookies.xhs || cookies.rednote);
+      media = await extractXiaohongshu(validatedUrl, cookies);
     } else {
       const message = "目前支持抖音、Bilibili、快手和小红书的分享链接";
       return json(

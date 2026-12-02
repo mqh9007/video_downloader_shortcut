@@ -111,6 +111,10 @@ npx wrangler deploy
 会自动使用该登录态。已配置 `PUBLIC_API_KEY` 的部署继续使用 `X-API-Key`。
 会话过期时通过 Secret 更新 Cookie。
 
+如果小红书把笔记跳转到 `www.rednote.com` 并要求登录，在 RedNote 网页登录自己的账号，
+将该站点的 `Cookie` 请求头值单独设为 Worker Secret `REDNOTE_COOKIE`。
+两种 Cookie 仅用于各自域名的 HTTPS 笔记页。
+
 ## 抖音 Cookie（必需）
 
 抖音已在 2026 年移除公开分享页里的 SSR 作品数据（`window._ROUTER_DATA` 中不再有

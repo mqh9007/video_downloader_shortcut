@@ -14,6 +14,8 @@ const RATE_LIMITED = "小红书暂时限制了请求频率，请稍后再试";
 const PAGE_LIMIT = 5 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 12000;
 
+type NoteCookies = { xhs?: string; rednote?: string };
+
 function webUrl(value: string, base?: string): URL | null {
   try {
     const url = new URL(value, base);
@@ -39,8 +41,12 @@ function canFetch(url: URL): boolean {
   return NOTE_HOSTS.has(url.hostname) && NOTE_PATH.test(url.pathname);
 }
 
-function sessionStatus(cookieSent: boolean): string {
-  return cookieSent ? "本次已发送 XHS_COOKIE" : "本次未发送 XHS_COOKIE";
+function cookieName(url: URL): string {
+  return REDNOTE_HOSTS.has(url.hostname) ? "REDNOTE_COOKIE" : "XHS_COOKIE";
+}
+
+function sessionStatus(url: URL, cookieSent: boolean): string {
+  return `本次${cookieSent ? "已" : "未"}发送 ${cookieName(url)}`;
 }
 
 function accessError(url: URL, cookieSent: boolean, status = 0): string | null {
@@ -48,25 +54,23 @@ function accessError(url: URL, cookieSent: boolean, status = 0): string | null {
   if (status === 403 || /^\/(?:captcha|verify)(?:\/|$)/.test(url.pathname)
     || /^\/website-login\/(?:captcha|verify)(?:\/|$)/.test(url.pathname)
     || url.pathname.startsWith("/404/sec_")) {
-    return `${RESTRICTED}（${sessionStatus(cookieSent)}）`;
+    return `${RESTRICTED}（${sessionStatus(url, cookieSent)}）`;
   }
   if (status === 401 || /^\/(?:login|website-login)(?:\/|$)/.test(url.pathname)) {
-    if (REDNOTE_HOSTS.has(url.hostname)) {
-      return "RedNote 要求登录后查看此笔记，请在 RedNote 中打开原笔记";
-    }
-    const next = cookieSent ? "请确认该网页登录会话仍有效" : "请检查当前部署的 XHS_COOKIE 配置";
-    return `小红书要求登录（${sessionStatus(cookieSent)}），${next}`;
+    const platform = REDNOTE_HOSTS.has(url.hostname) ? "RedNote" : "小红书";
+    const next = cookieSent ? "请确认该网页登录会话仍有效" : `请检查当前部署的 ${cookieName(url)} 配置`;
+    return `${platform}要求登录（${sessionStatus(url, cookieSent)}），${next}`;
   }
   if (status === 429) return RATE_LIMITED;
   return null;
 }
 
-function unsupportedRedirect(target: URL | null, stage: string, cookieSent: boolean): Error {
+function unsupportedRedirect(from: URL, target: URL | null, stage: string, cookieSent: boolean): Error {
   const knownHost = target && (NOTE_HOSTS.has(target.hostname) || SHORT_HOSTS.has(target.hostname));
   // Keep redirect queries, note IDs, and credentials out of errors and logs.
   const path = target?.pathname.match(/^\/(?:404|[a-z][a-z-]{0,30})(?=\/|$)/)?.[0];
   const destination = knownHost ? `${target.hostname}${path ?? "/"}` : "未支持的目标";
-  return new Error(`小红书${stage}跳转到非笔记地址 ${destination}（${sessionStatus(cookieSent)}）`);
+  return new Error(`小红书${stage}跳转到非笔记地址 ${destination}（${sessionStatus(from, cookieSent)}）`);
 }
 
 function transportError(url: URL, cookieSent: boolean, stage: "fetch" | "read", timedOut: boolean): Error {
@@ -74,18 +78,23 @@ function transportError(url: URL, cookieSent: boolean, stage: "fetch" | "read", 
   const reason = timedOut ? "超时" : "失败";
   console.warn("[XHS] 请求异常", { host: url.hostname, stage, timedOut, cookieSent });
   const action = stage === "fetch" ? "连接" : "读取";
-  return new Error(`小红书${destination}${action}${reason}（${sessionStatus(cookieSent)}），请稍后重试`);
+  return new Error(`小红书${destination}${action}${reason}（${sessionStatus(url, cookieSent)}），请稍后重试`);
 }
 
-async function fetchNote(initial: string, cookie?: string): Promise<{ url: string; html: string; cookieSent: boolean }> {
+async function fetchNote(initial: string, cookies: NoteCookies): Promise<{ url: string; html: string; cookieSent: boolean }> {
   let url = webUrl(initial);
   let retriesRemaining = 1;
   for (let hop = 0; url && canFetch(url) && hop <= 5;) {
     const requestUrl = url;
     const headers = new Headers();
-    if (cookie && requestUrl.origin === "https://www.xiaohongshu.com" && NOTE_PATH.test(requestUrl.pathname)) {
-      headers.set("Cookie", cookie);
-      headers.set("Cache-Control", "no-store");
+    if (NOTE_PATH.test(requestUrl.pathname)) {
+      const cookie = requestUrl.origin === "https://www.xiaohongshu.com" ? cookies.xhs
+        : requestUrl.origin === "https://www.rednote.com" ? cookies.rednote : undefined;
+      if (cookie) {
+        if (/[^\x20-\x7e]/.test(cookie)) throw new Error(`${cookieName(requestUrl)} 格式无效`);
+        headers.set("Cookie", cookie);
+        headers.set("Cache-Control", "no-store");
+      }
     }
     const cookieSent = headers.has("Cookie");
     const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -123,15 +132,15 @@ async function fetchNote(initial: string, cookie?: string): Promise<{ url: strin
     if (error) throw new Error(error);
     if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
       if (NOTE_HOSTS.has(requestUrl.hostname)) {
-        throw new Error(`小红书笔记页返回 HTTP ${response.status}（${sessionStatus(cookieSent)}）`);
+        throw new Error(`小红书笔记页返回 HTTP ${response.status}（${sessionStatus(requestUrl, cookieSent)}）`);
       }
       throw new Error(`小红书短链返回 HTTP ${response.status}，未提供笔记跳转地址`);
     }
     url = webUrl(location, requestUrl.href);
-    const redirectError = url && accessError(url, cookieSent);
+    const redirectError = url && accessError(url, url.origin === requestUrl.origin && cookieSent);
     if (redirectError) throw new Error(redirectError);
     if (!url || !canFetch(url)) {
-      throw unsupportedRedirect(url, SHORT_HOSTS.has(requestUrl.hostname) ? "短链" : "笔记页", cookieSent);
+      throw unsupportedRedirect(requestUrl, url, SHORT_HOSTS.has(requestUrl.hostname) ? "短链" : "笔记页", cookieSent);
     }
     hop += 1;
   }
@@ -189,10 +198,11 @@ function imageFilename(url: string, index: string): string {
 }
 
 export function parseXiaohongshuNote(html: string, page: string, cookieSent = false): VideoInfo {
-  const id = NOTE_PATH.exec(new URL(page).pathname)?.[1];
+  const pageUrl = new URL(page);
+  const id = NOTE_PATH.exec(pageUrl.pathname)?.[1];
   if (!id) throw new Error(SHORT_UNAVAILABLE);
   const match = html.match(/<script\b[^>]*>\s*window\.(?:__INITIAL_STATE__|INITIAL_STATE)\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script\s*>/i);
-  if (!match) throw new Error(`小红书笔记页没有返回可解析的数据（${sessionStatus(cookieSent)}）`);
+  if (!match) throw new Error(`小红书笔记页没有返回可解析的数据（${sessionStatus(pageUrl, cookieSent)}）`);
   let state: unknown;
   try {
     state = JSON.parse(match[1].replace(/"(?:[^"\\]|\\.)*"|\bundefined\b/g, (value) => value === "undefined" ? "null" : value));
@@ -202,7 +212,7 @@ export function parseXiaohongshuNote(html: string, page: string, cookieSent = fa
   const details = object(object(object(state).note).noteDetailMap);
   const note = object(object(details[id]).note);
   if (Object.keys(note).length === 0) {
-    throw new Error(`小红书页面未包含此笔记的内容（${sessionStatus(cookieSent)}）`);
+    throw new Error(`小红书页面未包含此笔记的内容（${sessionStatus(pageUrl, cookieSent)}）`);
   }
   const title = [note.title, note.desc].find((value): value is string => typeof value === "string" && value.trim().length > 0);
   const name = object(note.user).nickname;
@@ -241,10 +251,9 @@ export function parseXiaohongshuNote(html: string, page: string, cookieSent = fa
   };
 }
 
-export async function extractXiaohongshu(url: string, cookie?: string): Promise<VideoInfo> {
+export async function extractXiaohongshu(url: string, cookies: NoteCookies = {}): Promise<VideoInfo> {
   const initial = webUrl(url);
   if (!initial || !canFetch(initial)) throw new Error("请粘贴小红书公开笔记的分享短链或笔记链接");
-  if (cookie && /[^\x20-\x7e]/.test(cookie)) throw new Error("小红书 Cookie 格式无效");
-  const page = await fetchNote(url, cookie);
+  const page = await fetchNote(url, cookies);
   return parseXiaohongshuNote(page.html, page.url, page.cookieSent);
 }
