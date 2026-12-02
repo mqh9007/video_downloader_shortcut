@@ -1,8 +1,8 @@
 /**
- * 快手解析模块。优先读取移动分享页和桌面作品页提供的视频信息。
+ * 快手解析模块。读取公开分享页提供的视频和图集资源。
  */
 
-import type { VideoInfo } from "../models";
+import type { MediaAsset, VideoInfo } from "../models";
 import { validatePublicUrl } from "../security";
 
 const KUAISHOU_UA =
@@ -18,7 +18,7 @@ const MEDIA_DOMAINS = ["kwaicdn.com", "kwimgs.com", "yximgs.com", "kuaishou.com"
 
 function isMobileSharePage(target: URL): boolean {
   return target.protocol === "https:"
-    && /^[a-z0-9-]+\.m\.chenzhongtech\.com$/.test(target.hostname)
+    && (target.hostname === "c.kuaishou.com" || /^[a-z0-9-]+\.m\.chenzhongtech\.com$/.test(target.hostname))
     && /^\/fw\/photo\/[a-zA-Z0-9_-]+\/?$/.test(target.pathname);
 }
 
@@ -56,28 +56,117 @@ async function fetchSharePage(url: string): Promise<{ url: string; html: string 
   throw new KuaishouError("快手公开分享页暂时无法访问，请检查链接或稍后重试。");
 }
 
+type SharePhoto = {
+  id?: string;
+  photoId?: string;
+  caption?: string;
+  userName?: string;
+  duration?: number;
+  coverUrls?: { url?: string }[];
+  mainMvUrls?: { url?: string }[];
+  atlas?: unknown;
+  ext_params?: unknown;
+};
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return {};
+    }
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function asList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : value == null ? [] : [value];
+}
+
+function publicMediaUrl(value: unknown, base?: string): URL | undefined {
+  if (typeof value !== "string" || !value.trim()) return;
+  try {
+    const url = new URL(value, base);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.port) return;
+    if (!isKuaishouMediaUrl(url.href)) return;
+    url.protocol = "https:";
+    return url;
+  } catch {
+    return;
+  }
+}
+
+function atlasImages(photo: SharePhoto): MediaAsset[] {
+  for (const data of [photo.atlas, asRecord(photo.ext_params).atlas]) {
+    const atlas = asRecord(data);
+    if (!Array.isArray(atlas.list)) continue;
+    const domains = [...asList(atlas.cdn), ...asList(atlas.cdnList)];
+    const origins = domains.flatMap((entry) => {
+      const domain = typeof entry === "string" ? entry : asRecord(entry).cdn;
+      if (typeof domain !== "string" || !domain.trim()) return [];
+      const url = publicMediaUrl(/^https?:\/\//i.test(domain) ? domain : `https://${domain.replace(/^\/\//, "")}`);
+      return url ? [url.origin] : [];
+    });
+    const assets: MediaAsset[] = [];
+    const seen = new Set<string>();
+    for (const entry of atlas.list) {
+      const path = typeof entry === "string" ? entry : asRecord(entry).url;
+      let image = publicMediaUrl(path);
+      if (!image) {
+        for (const origin of origins) {
+          image = publicMediaUrl(path, origin);
+          if (image) break;
+        }
+      }
+      if (!image || seen.has(image.href)) continue;
+      seen.add(image.href);
+      const ext = image.pathname.match(/\.(jpe?g|png|webp|gif|avif|heic)$/i)?.[0].toLowerCase() ?? "";
+      assets.push({
+        kind: "image", url: image.href,
+        filename: `图片_${String(assets.length + 1).padStart(2, "0")}${ext}`,
+      });
+    }
+    if (assets.length) return assets;
+  }
+  return [];
+}
+
+function atlasInfo(photo: SharePhoto, pageUrl: string, uploader?: string): VideoInfo | null {
+  const assets = atlasImages(photo);
+  if (!assets.length) return null;
+  return {
+    id: photo.photoId ?? photo.id ?? extractPhotoId(pageUrl) ?? "",
+    title: photo.caption || "快手图文作品",
+    uploader: uploader ?? photo.userName ?? null,
+    duration: null,
+    thumbnail: assets[0].url,
+    webpage_url: pageUrl,
+    media_type: "gallery",
+    assets,
+    formats: [{
+      id: "gallery", label: `图文合集 · ${assets.length} 张图片`,
+      ext: "zip", height: null, filesize: null, has_audio: false,
+    }],
+  };
+}
+
 function parseMobileShare(url: string, html: string): VideoInfo | null {
   if (!new URL(url).pathname.startsWith("/fw/photo/")) return null;
   const stateMatch = html.match(/window\.INIT_STATE\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/);
   if (!stateMatch) return null;
-  const state = JSON.parse(stateMatch[1]) as Record<string, {
-    photo?: {
-      photoId?: string;
-      caption?: string;
-      userName?: string;
-      duration?: number;
-      coverUrls?: { url?: string }[];
-      mainMvUrls?: { url?: string }[];
-    };
-  } | null>;
-  const entries = Object.values(state).filter((entry) => Array.isArray(entry?.photo?.mainMvUrls));
-  const photo = entries.length === 1 ? entries[0]?.photo : undefined;
+  const state = JSON.parse(stateMatch[1]) as Record<string, { photo?: SharePhoto } | null>;
+  const entries = Object.values(state).flatMap((entry) => {
+    const photo = entry?.photo;
+    return photo && (Array.isArray(photo.mainMvUrls) || photo.atlas || asRecord(photo.ext_params).atlas) ? [photo] : [];
+  });
+  const pathId = new URL(url).pathname.split("/").filter(Boolean).at(-1);
+  const photo = entries.length === 1 ? entries[0] : entries.find((item) => item.photoId === pathId || item.id === pathId);
   if (!photo) return null;
+  const gallery = atlasInfo(photo, url);
+  if (gallery) return gallery;
   for (const item of photo.mainMvUrls ?? []) {
-    if (typeof item?.url !== "string") continue;
-    const media = new URL(item.url, url);
-    if (!["http:", "https:"].includes(media.protocol) || media.username || media.password || media.port
-      || !isKuaishouMediaUrl(media.href) || !/\.mp4$/i.test(media.pathname)) continue;
+    const media = publicMediaUrl(item?.url, url);
+    if (!media || !/\.mp4$/i.test(media.pathname)) continue;
     return {
       ...buildFromUrl(url, media.href, html),
       id: photo.photoId ?? "",
@@ -144,16 +233,34 @@ async function tryGraphQL(photoId: string): Promise<VideoInfo | null> {
   }
 }
 
-/** 策略 2：抓取分享页 HTML 中的 __APOLLO_STATE__ */
+/** 策略 2：读取桌面分享页的 Apollo 缓存 */
 function tryHtmlApollo(url: string, html: string): VideoInfo | null {
   try {
-    const apolloMatch = html.match(/window\.__APOLLO_STATE__\s*=\s*(\{.*?\})\s*(?:<\/script>|\n)/s);
+    const apolloMatch = html.match(/window\.(?:__APOLLO_STATE__|APOLLO_STATE)\s*=\s*(\{.*?\})\s*;?\s*(?:<\/script>|\n)/s);
     if (!apolloMatch) return null;
 
     const data = JSON.parse(apolloMatch[1]) as Record<string, any>;
     const graphPayloads = Object.values(data).filter(
       (v: any) => v && typeof v === "object" && ("photo" in v || "photos" in v || "photoId" in v),
     );
+
+    const photoId = extractPhotoId(url);
+    if (photoId) {
+      // Apollo 可能将作品与作者放在独立的缓存项里。
+      const resolve = (value: unknown): Record<string, unknown> => {
+        const item = asRecord(value);
+        const key = item.__ref ?? (item.type === "id" ? item.id : undefined);
+        return typeof key === "string" ? asRecord(data[key]) : item;
+      };
+      for (const candidate of graphPayloads) {
+        const payload = asRecord(candidate);
+        const photo = resolve(payload.photo);
+        if (photo.id !== photoId && photo.photoId !== photoId) continue;
+        const author = resolve(payload.author).name;
+        const gallery = atlasInfo(photo, url, typeof author === "string" ? author : undefined);
+        if (gallery) return gallery;
+      }
+    }
 
     for (const payload of graphPayloads) {
       const photo = (payload as any).photo ?? (payload as any).photos?.[0];
@@ -242,8 +349,8 @@ export async function extractKuaishou(url: string): Promise<VideoInfo> {
   } catch {
     // 公开页面的数据格式不匹配时，继续检查其他 HTML 元数据。
   }
-  const publicVideo = mobile ?? tryHtmlApollo(page.url, page.html) ?? tryHtmlScrape(page.url, page.html);
-  if (publicVideo) return publicVideo;
+  const publicMedia = mobile ?? tryHtmlApollo(page.url, page.html) ?? tryHtmlScrape(page.url, page.html);
+  if (publicMedia) return publicMedia;
   const photoId = extractPhotoId(page.url);
   const detail = photoId ? await tryGraphQL(photoId) : null;
   if (detail) return detail;

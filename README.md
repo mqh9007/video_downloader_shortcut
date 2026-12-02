@@ -64,6 +64,8 @@ npx wrangler secret put PROXY_DOWNLOADS
 - 快手：`Referer: https://www.kuaishou.com/`
 - 小红书：`Referer: https://www.xiaohongshu.com/`。链接失效时，从 App 重新复制公开笔记的分享链接。
 
+快手公开图文作品的图片按作品顺序返回为 `downloads` 中的 `image` 项。
+
 #### `code` 取值
 
 快捷指令可以按 `code` 分支给不同通知：
