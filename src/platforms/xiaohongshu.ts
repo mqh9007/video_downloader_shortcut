@@ -2,7 +2,10 @@ import type { MediaAsset, VideoInfo } from "../models";
 
 export const XHS_REFERER = "https://www.xiaohongshu.com/";
 const SHORT_HOSTS = new Set(["xhslink.com", "www.xhslink.com", "xhslink.cn", "www.xhslink.cn"]);
-const NOTE_HOSTS = new Set(["xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohongshu.com"]);
+const REDNOTE_HOSTS = new Set(["rednote.com", "www.rednote.com"]);
+const NOTE_HOSTS = new Set([
+  "xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohongshu.com", ...REDNOTE_HOSTS,
+]);
 const NOTE_PATH = /^\/(?:explore|discovery\/item|user\/profile\/[0-9a-f]{24})\/([0-9a-f]{24})\/?$/i;
 const MEDIA_DOMAINS = ["xhscdn.com", "xhsimg.com"];
 const SHORT_UNAVAILABLE = "小红书分享链接未跳转到支持的笔记页，请在 App 内打开原链接确认";
@@ -48,6 +51,9 @@ function accessError(url: URL, cookieSent: boolean, status = 0): string | null {
     return `${RESTRICTED}（${sessionStatus(cookieSent)}）`;
   }
   if (status === 401 || /^\/(?:login|website-login)(?:\/|$)/.test(url.pathname)) {
+    if (REDNOTE_HOSTS.has(url.hostname)) {
+      return "RedNote 要求登录后查看此笔记，请在 RedNote 中打开原笔记";
+    }
     const next = cookieSent ? "请确认该网页登录会话仍有效" : "请检查当前部署的 XHS_COOKIE 配置";
     return `小红书要求登录（${sessionStatus(cookieSent)}），${next}`;
   }
@@ -56,10 +62,9 @@ function accessError(url: URL, cookieSent: boolean, status = 0): string | null {
 }
 
 function unsupportedRedirect(target: URL | null, stage: string, cookieSent: boolean): Error {
-  const knownHost = target && (NOTE_HOSTS.has(target.hostname) || SHORT_HOSTS.has(target.hostname)
-    || ["rednote.com", "www.rednote.com"].includes(target.hostname));
+  const knownHost = target && (NOTE_HOSTS.has(target.hostname) || SHORT_HOSTS.has(target.hostname));
   // Keep redirect queries, note IDs, and credentials out of errors and logs.
-  const path = target?.pathname.match(/^\/(?:[a-z][a-z-]{0,30})(?=\/|$)/)?.[0];
+  const path = target?.pathname.match(/^\/(?:404|[a-z][a-z-]{0,30})(?=\/|$)/)?.[0];
   const destination = knownHost ? `${target.hostname}${path ?? "/"}` : "未支持的目标";
   return new Error(`小红书${stage}跳转到非笔记地址 ${destination}（${sessionStatus(cookieSent)}）`);
 }
