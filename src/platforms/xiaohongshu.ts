@@ -1,3 +1,4 @@
+import parseJson5 from "json5/lib/parse.js";
 import type { MediaAsset, VideoInfo } from "../models";
 
 export const XHS_REFERER = "https://www.xiaohongshu.com/";
@@ -197,18 +198,56 @@ function imageFilename(url: string, index: string): string {
   return `图片_${index}${ext ? "." + ext.toLowerCase() : ""}`;
 }
 
+function inlineNoteState(html: string): string | null {
+  const assignment = /<script\b[^>]*>\s*window\.(?:__INITIAL_STATE__|INITIAL_STATE)\s*=\s*(?=\{)/i.exec(html);
+  if (!assignment) return null;
+  const start = assignment.index + assignment[0].length;
+  const closeScript = /<\/script\s*>/gi;
+  closeScript.lastIndex = start;
+  const end = closeScript.exec(html)?.index;
+  const source = html.slice(start, end);
+  // Ignore braces inside quoted text or comments. Only the assigned object is data.
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[{}]|\b(?:undefined|void\s+0)\b(?!\s*:)/g;
+  const pieces: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (const match of source.matchAll(tokens)) {
+    const token = match[0];
+    if (token === "{") depth += 1;
+    else if (token === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        pieces.push(source.slice(from, match.index + 1));
+        return pieces.join("");
+      }
+    } else if (token === "undefined" || token.startsWith("void")) {
+      pieces.push(source.slice(from, match.index), "null");
+      from = match.index + token.length;
+    }
+  }
+  throw new Error("小红书笔记页返回的数据对象不完整");
+}
+
+function parseNoteState(source: string): unknown {
+  try {
+    return JSON.parse(source);
+  } catch {
+    try {
+      return parseJson5<unknown>(source);
+    } catch (error) {
+      const position = error instanceof Error ? /\bat (\d+:\d+)$/.exec(error.message)?.[1] : undefined;
+      throw new Error(`暂时无法读取小红书笔记数据${position ? `（数据位置 ${position}）` : ""}`);
+    }
+  }
+}
+
 export function parseXiaohongshuNote(html: string, page: string, cookieSent = false): VideoInfo {
   const pageUrl = new URL(page);
   const id = NOTE_PATH.exec(pageUrl.pathname)?.[1];
   if (!id) throw new Error(SHORT_UNAVAILABLE);
-  const match = html.match(/<script\b[^>]*>\s*window\.(?:__INITIAL_STATE__|INITIAL_STATE)\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script\s*>/i);
-  if (!match) throw new Error(`小红书笔记页没有返回可解析的数据（${sessionStatus(pageUrl, cookieSent)}）`);
-  let state: unknown;
-  try {
-    state = JSON.parse(match[1].replace(/"(?:[^"\\]|\\.)*"|\bundefined\b/g, (value) => value === "undefined" ? "null" : value));
-  } catch {
-    throw new Error("暂时无法读取小红书笔记数据，请稍后重试");
-  }
+  const source = inlineNoteState(html);
+  if (!source) throw new Error(`小红书笔记页没有返回可解析的数据（${sessionStatus(pageUrl, cookieSent)}）`);
+  const state = parseNoteState(source);
   const details = object(object(object(state).note).noteDetailMap);
   const note = object(object(details[id]).note);
   if (Object.keys(note).length === 0) {
