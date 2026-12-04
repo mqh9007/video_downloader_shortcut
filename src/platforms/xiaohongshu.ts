@@ -198,14 +198,7 @@ function imageFilename(url: string, index: string): string {
   return `图片_${index}${ext ? "." + ext.toLowerCase() : ""}`;
 }
 
-function inlineNoteState(html: string): string | null {
-  const assignment = /<script\b[^>]*>\s*window\.(?:__INITIAL_STATE__|INITIAL_STATE)\s*=\s*(?=\{)/i.exec(html);
-  if (!assignment) return null;
-  const start = assignment.index + assignment[0].length;
-  const closeScript = /<\/script\s*>/gi;
-  closeScript.lastIndex = start;
-  const end = closeScript.exec(html)?.index;
-  const source = html.slice(start, end);
+function readObject(source: string): string {
   // Ignore braces inside quoted text or comments. Only the assigned object is data.
   const tokens = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[{}]|\b(?:undefined|void\s+0)\b(?!\s*:)/g;
   const pieces: string[] = [];
@@ -228,16 +221,61 @@ function inlineNoteState(html: string): string | null {
   throw new Error("小红书笔记页返回的数据对象不完整");
 }
 
-function parseNoteState(source: string): unknown {
+function inlineNoteState(html: string): string | null {
+  const assignment = /<script\b[^>]*>\s*window\.(?:__INITIAL_STATE__|INITIAL_STATE)\s*=\s*(?=\{)/i.exec(html);
+  if (!assignment) return null;
+  const start = assignment.index + assignment[0].length;
+  const closeScript = /<\/script\s*>/gi;
+  closeScript.lastIndex = start;
+  return readObject(html.slice(start, closeScript.exec(html)?.index));
+}
+
+function objectField(source: string, name: string): string | null {
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[{}\[\]]|[\w$]+/g;
+  let depth = 0;
+  for (const match of source.matchAll(tokens)) {
+    const token = match[0];
+    if (token === "{" || token === "[") depth += 1;
+    else if (token === "}" || token === "]") depth -= 1;
+    else if (depth === 1 && (token === name || token === `"${name}"` || token === `'${name}'`)) {
+      const tail = source.slice(match.index + token.length);
+      const separator = /^\s*:\s*(?=\{)/.exec(tail);
+      if (separator) return readObject(tail.slice(separator[0].length));
+    }
+  }
+  return null;
+}
+
+function parseStateObject(source: string): unknown {
   try {
     return JSON.parse(source);
   } catch {
+    return parseJson5<unknown>(source);
+  }
+}
+
+function noteFromState(source: string, id: string): Record<string, unknown> {
+  try {
+    const state = object(parseStateObject(source));
+    const details = object(object(state.note).noteDetailMap);
+    return object(object(details[id]).note);
+  } catch (error) {
+    // Page-wide values can contain JavaScript expressions unrelated to the requested note.
+    // Locate its exact object directly, then decode that object as data.
+    let selected: string | null = source;
+    let failure = error;
     try {
-      return parseJson5<unknown>(source);
-    } catch (error) {
-      const position = error instanceof Error ? /\bat (\d+:\d+)$/.exec(error.message)?.[1] : undefined;
-      throw new Error(`暂时无法读取小红书笔记数据${position ? `（数据位置 ${position}）` : ""}`);
+      for (const field of ["note", "noteDetailMap", id, "note"]) {
+        selected = selected && objectField(selected, field);
+        if (!selected) break;
+      }
+      if (selected) return object(parseStateObject(selected));
+    } catch (selectedError) {
+      failure = selectedError;
     }
+    const position = failure instanceof Error ? /\bat (\d+:\d+)$/.exec(failure.message)?.[1] : undefined;
+    const scope = selected ? "笔记对象" : "页面数据";
+    throw new Error(`暂时无法读取小红书笔记数据（${scope}${position ? ` ${position}` : ""}）`);
   }
 }
 
@@ -247,9 +285,7 @@ export function parseXiaohongshuNote(html: string, page: string, cookieSent = fa
   if (!id) throw new Error(SHORT_UNAVAILABLE);
   const source = inlineNoteState(html);
   if (!source) throw new Error(`小红书笔记页没有返回可解析的数据（${sessionStatus(pageUrl, cookieSent)}）`);
-  const state = parseNoteState(source);
-  const details = object(object(object(state).note).noteDetailMap);
-  const note = object(object(details[id]).note);
+  const note = noteFromState(source, id);
   if (Object.keys(note).length === 0) {
     throw new Error(`小红书页面未包含此笔记的内容（${sessionStatus(pageUrl, cookieSent)}）`);
   }
